@@ -2,6 +2,7 @@ import { CreemClient } from "./creem";
 import type { Env } from "./env";
 import { type Deps, handle } from "./handler";
 import { importPrivateKey } from "./sign";
+import { RoutingStore, SubscriptionKeyStore } from "./subscription";
 
 let cachedKey: Promise<CryptoKey> | null = null;
 
@@ -14,15 +15,17 @@ export default {
       });
     }
     cachedKey ??= importPrivateKey(env.LICENSE_PRIVATE_KEY_PEM);
+    const base = (env.CREEM_API_BASE ?? "https://api.creem.io").replace(/\/+$/, "");
+    // Bound: a detached `fetch` throws "Illegal invocation" in the Workers runtime.
+    const fetchImpl: typeof fetch = (input, init) => fetch(input, init);
+    const privateKey = await cachedKey;
     const deps: Deps = {
-      store: new CreemClient({
-        base: (env.CREEM_API_BASE ?? "https://api.creem.io").replace(/\/+$/, ""),
-        apiKey: env.CREEM_API_KEY,
-        // Bound: a detached `fetch` throws "Illegal invocation" in the Workers runtime.
-        fetchImpl: (input, init) => fetch(input, init),
-      }),
+      store: new RoutingStore(
+        new CreemClient({ base, apiKey: env.CREEM_API_KEY, fetchImpl }),
+        new SubscriptionKeyStore({ base, apiKey: env.CREEM_API_KEY, fetchImpl, privateKey }),
+      ),
       now: () => Date.now(),
-      privateKey: await cachedKey,
+      privateKey,
       leaseDays: Math.max(1, Number.parseInt(env.LEASE_DAYS ?? "7", 10) || 7),
     };
     return handle(request, deps);
