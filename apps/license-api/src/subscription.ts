@@ -60,7 +60,7 @@ interface CreemSubscription {
   id: string;
   status: string;
   current_period_end_date?: string | null;
-  customer?: { email?: string | null; name?: string | null } | string | null;
+  customer?: { id?: string; email?: string | null; name?: string | null } | string | null;
 }
 
 export interface SubscriptionKeyStoreOptions {
@@ -87,6 +87,27 @@ export class SubscriptionKeyStore implements StoreClient {
     await this.parse(key);
   }
 
+  /**
+   * The thanks page's call: Creem redirected the buyer with signed ids; mint the
+   * key for that subscription if the signature holds and the subscription is live.
+   */
+  async keyForCheckout(rawQuery: string): Promise<CheckoutKey> {
+    const params = await verifyCheckoutRedirect(rawQuery, this.opts.apiKey);
+    if (!params) throw new ApiFail("license_not_found", "This link was not signed by the store. Use the page you were sent to after paying.", 403);
+    const subscriptionId = params.get("subscription_id") ?? "";
+    if (!/^sub_[A-Za-z0-9]{6,64}$/.test(subscriptionId)) {
+      throw new ApiFail("license_not_found", "This purchase has no subscription. Write to hello@bullpane.com.", 404);
+    }
+    const sub = await this.fetchSubscription(subscriptionId);
+    const customerId = typeof sub.customer === "object" && sub.customer ? sub.customer.id : sub.customer;
+    if (params.get("customer_id") && customerId && params.get("customer_id") !== customerId) {
+      throw new ApiFail("license_not_found", HUMAN.license_not_found, 404);
+    }
+    const lic = this.licenseFor(sub, `sub:${subscriptionId}`);
+    const key = await subscriptionKeyFor(subscriptionId, this.opts.privateKey);
+    return { key, licensee: lic.licensee, email: lic.email, subscriptionId };
+  }
+
   private async parse(key: string): Promise<string> {
     const m = KEY_RE.exec(key.trim());
     if (!m) throw new ApiFail("license_not_found", HUMAN.license_not_found, 404);
@@ -103,7 +124,12 @@ export class SubscriptionKeyStore implements StoreClient {
     if (expectedActivation !== null && expectedActivation !== activationId) {
       throw new ApiFail("license_activation_mismatch", HUMAN.license_activation_mismatch, 403);
     }
-    const sub = await this.fetchSubscription(subscriptionId);
+    return this.licenseFor(await this.fetchSubscription(subscriptionId), activationId);
+  }
+
+  /** Pro follows the subscription: live → lease, over → refusal. */
+  private licenseFor(sub: CreemSubscription, activationId: string): StoreLicense {
+    const subscriptionId = sub.id;
     const now = (this.opts.now ?? Date.now)();
     const periodEnd = sub.current_period_end_date ? Date.parse(sub.current_period_end_date) : Number.NaN;
 
@@ -162,6 +188,56 @@ export class SubscriptionKeyStore implements StoreClient {
     const code = response.status === 404 ? "license_not_found" : "upstream_unavailable";
     throw new ApiFail(code, HUMAN[code], statusFor(code));
   }
+}
+
+/** What the thanks page gets back after a verified checkout redirect. */
+export interface CheckoutKey {
+  key: string;
+  licensee: string;
+  email: string;
+  subscriptionId: string;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Query params in the order they arrive, decoded, as Creem signs them. */
+function orderedParams(rawQuery: string): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const part of rawQuery.replace(/^\?/, "").split("&")) {
+    if (!part) continue;
+    const i = part.indexOf("=");
+    const k = decodeURIComponent((i < 0 ? part : part.slice(0, i)).replaceAll("+", " "));
+    const v = i < 0 ? "" : decodeURIComponent(part.slice(i + 1).replaceAll("+", " "));
+    out.push([k, v]);
+  }
+  return out;
+}
+
+const DOC_ORDER = ["checkout_id", "order_id", "customer_id", "subscription_id", "product_id", "request_id"];
+
+/**
+ * Creem's success-URL signature: sha256 hex of "k1=v1|k2=v2|...|salt=<api key>",
+ * params in redirect order, signature itself and null/empty values left out.
+ * The documented order is tried as well, so a re-ordered URL still verifies.
+ */
+export async function verifyCheckoutRedirect(rawQuery: string, apiKey: string): Promise<Map<string, string> | null> {
+  const params = orderedParams(rawQuery);
+  const signature = params.find(([k]) => k === "signature")?.[1] ?? "";
+  if (!/^[0-9a-f]{64}$/i.test(signature)) return null;
+  const signed = params.filter(([k, v]) => k !== "signature" && v !== "" && v !== "null");
+  const byDoc = [...signed].sort((a, b) => {
+    const ia = DOC_ORDER.indexOf(a[0]);
+    const ib = DOC_ORDER.indexOf(b[0]);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  for (const order of [signed, byDoc]) {
+    const expected = await sha256Hex([...order.map(([k, v]) => `${k}=${v}`), `salt=${apiKey}`].join("|"));
+    if (sameString(expected, signature.toLowerCase())) return new Map(signed);
+  }
+  return null;
 }
 
 /** Sends subscription keys to SubscriptionKeyStore and everything else to the store. */

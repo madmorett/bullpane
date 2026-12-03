@@ -19,11 +19,10 @@ export default {
     // Bound: a detached `fetch` throws "Illegal invocation" in the Workers runtime.
     const fetchImpl: typeof fetch = (input, init) => fetch(input, init);
     const privateKey = await cachedKey;
+    const subscriptions = new SubscriptionKeyStore({ base, apiKey: env.CREEM_API_KEY, fetchImpl, privateKey });
     const deps: Deps = {
-      store: new RoutingStore(
-        new CreemClient({ base, apiKey: env.CREEM_API_KEY, fetchImpl }),
-        new SubscriptionKeyStore({ base, apiKey: env.CREEM_API_KEY, fetchImpl, privateKey }),
-      ),
+      store: new RoutingStore(new CreemClient({ base, apiKey: env.CREEM_API_KEY, fetchImpl }), subscriptions),
+      checkoutKey: (rawQuery) => subscriptions.keyForCheckout(rawQuery),
       now: () => Date.now(),
       privateKey,
       leaseDays: Math.max(1, Number.parseInt(env.LEASE_DAYS ?? "7", 10) || 7),

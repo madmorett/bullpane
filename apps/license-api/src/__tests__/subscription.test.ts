@@ -3,7 +3,7 @@
  * reads the subscription on every lease, and Creem license keys still go to
  * the license endpoints.
  */
-import { generateKeyPairSync, verify as cryptoVerify } from "node:crypto";
+import { createHash, generateKeyPairSync, verify as cryptoVerify } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,13 +50,36 @@ function creem(sub: unknown, seen: Seen = [], status = 200): typeof fetch {
   }) as typeof fetch;
 }
 
+const subs = (fetchImpl: typeof fetch) =>
+  new SubscriptionKeyStore({ base: "https://creem.test", apiKey: "k", fetchImpl, privateKey, now: () => NOW });
+
+/** A success-URL query signed the way Creem documents it, with API key "k". */
+function signed(params: Array<[string, string]>, apiKey = "k"): string {
+  const data = [...params.filter(([, v]) => v !== "" && v !== "null").map(([k, v]) => `${k}=${v}`), `salt=${apiKey}`].join("|");
+  const sig = createHash("sha256").update(data).digest("hex");
+  return `?${[...params, ["signature", sig] as [string, string]].map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&")}`;
+}
+
+const REDIRECT: Array<[string, string]> = [
+  ["checkout_id", "ch_1"],
+  ["order_id", "ord_1"],
+  ["customer_id", "cust_1"],
+  ["subscription_id", SUB],
+  ["product_id", "prod_1"],
+];
+
+const fromSite = (body: unknown) =>
+  new Request("https://api.bullpane.com/v1/checkout/key", {
+    method: "POST",
+    headers: { "content-type": "text/plain", origin: "https://bullpane.com" },
+    body: JSON.stringify(body),
+  });
+
 function deps(fetchImpl: typeof fetch): Deps {
   const base = "https://creem.test";
   return {
-    store: new RoutingStore(
-      new CreemClient({ base, apiKey: "k", fetchImpl }),
-      new SubscriptionKeyStore({ base, apiKey: "k", fetchImpl, privateKey, now: () => NOW }),
-    ),
+    store: new RoutingStore(new CreemClient({ base, apiKey: "k", fetchImpl }), subs(fetchImpl)),
+    checkoutKey: (q) => subs(fetchImpl).keyForCheckout(q),
     now: () => NOW,
     privateKey,
     leaseDays: 7,
@@ -148,5 +171,47 @@ describe("subscription keys", () => {
     const res = await handle(post("/v1/license/activate", { key: "BULLPANE-ABCD-1234-EFGH", instance: { label: "prod" } }), deps(creem(subscription("active"), seen)));
     expect(res.status).toBe(404);
     expect(seen).toEqual(["/v1/licenses/activate"]);
+  });
+});
+
+describe("thanks page: key from the signed checkout redirect", () => {
+  it("answers the subscription key, with CORS for bullpane.com", async () => {
+    const res = await handle(fromSite({ query: signed(REDIRECT) }), deps(creem(subscription("active"))));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("access-control-allow-origin")).toBe("https://bullpane.com");
+    expect(await res.json()).toEqual({ key: KEY, licensee: "Example Infra", email: "infra@example.com", subscriptionId: SUB });
+  });
+
+  it("leaves null and empty params out of the signature, like Creem", async () => {
+    const q = signed([["checkout_id", "ch_1"], ["order_id", "null"], ["customer_id", "cust_1"], ["subscription_id", SUB], ["request_id", ""]]);
+    expect((await handle(fromSite({ query: q }), deps(creem(subscription("active"))))).status).toBe(200);
+  });
+
+  it("refuses a redirect whose ids were edited", async () => {
+    const q = signed(REDIRECT).replace(SUB, "sub_someoneElse1");
+    const seen: Seen = [];
+    const res = await handle(fromSite({ query: q }), deps(creem(subscription("active"), seen)));
+    expect(res.status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it("refuses a redirect signed with another API key, or unsigned", async () => {
+    expect((await handle(fromSite({ query: signed(REDIRECT, "other") }), deps(creem(subscription("active"))))).status).toBe(403);
+    expect((await handle(fromSite({ query: "?subscription_id=" + SUB }), deps(creem(subscription("active"))))).status).toBe(403);
+  });
+
+  it("refuses when the subscription belongs to another customer", async () => {
+    const q = signed(REDIRECT.map(([k, v]) => [k, k === "customer_id" ? "cust_other" : v] as [string, string]));
+    expect((await handle(fromSite({ query: q }), deps(creem(subscription("active"))))).status).toBe(404);
+  });
+
+  it("gives no key for a subscription that is not live", async () => {
+    expect((await handle(fromSite({ query: signed(REDIRECT) }), deps(creem(subscription("past_due"))))).status).toBe(403);
+  });
+
+  it("answers the CORS preflight", async () => {
+    const res = await handle(new Request("https://api.bullpane.com/v1/checkout/key", { method: "OPTIONS", headers: { origin: "https://www.bullpane.com" } }), deps(creem({})));
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-origin")).toBe("https://www.bullpane.com");
   });
 });

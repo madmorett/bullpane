@@ -19,15 +19,41 @@ is in `ARCHITECTURE.md`, "Why Pro and not Free".
 
 | | Subscription key | Offline key |
 |---|---|---|
-| Looks like | `BULLPANE-XXXX-XXXX-XXXX` | `eyJsaWNlbnNlZSI6…​.MEUCIQ…` |
-| Issued by | Creem, after checkout on bullpane.com | `scripts/gen-license.ts` by hand |
+| Looks like | `BULLPANE-S-sub_…-…` (or a Creem `BULLPANE-XXXX-XXXX-XXXX`) | `eyJsaWNlbnNlZSI6…​.MEUCIQ…` |
+| Issued by | the license API, shown on bullpane.com/thanks right after checkout | `scripts/gen-license.ts` by hand |
 | Verified by | the license API turns it into a signed **lease**; the server verifies the lease | the server, locally |
 | Talks to the internet | api.bullpane.com once on activation, then every 24 h | never |
-| Installations | exactly one (activation limit 1; remove to move) | whatever the payload says |
+| Installations | Creem keys: exactly one (activation limit 1). `BULLPANE-S` keys: not enforced | whatever the payload says |
 | Ends when | the subscription is cancelled, or the lease runs out after 7 days without contact | `expiresAt`, or never |
 
 The offline key exists for procurement and air-gapped installs. Everything else
 is a subscription key.
+
+### Where subscription keys come from
+
+Creem can issue license keys, but its docs say nothing about a key's expiry
+following a subscription's renewals or cancellation, and its API requires a fixed
+expiry. So the key is derived from the subscription instead:
+
+    BULLPANE-S-<creem subscription id>-<tag>
+
+`tag` is the first 16 bytes of the vendor key's Ed25519 signature over
+`bullpane-subscription-key:v1:<id>`. Ed25519 is deterministic, so the license API
+re-derives it with the key it already holds: no new secret, no storage, and nobody
+without the vendor key can mint one. On every activation and refresh the API reads
+the subscription from Creem: `active`/`trialing` → lease; `scheduled_cancel`/`canceled`
+→ lease until the paid period ends; anything else → refused. Pro follows the
+subscription with nothing to renew.
+
+Delivery: Creem redirects the buyer to `bullpane.com/thanks?checkout_id=…&subscription_id=…&signature=…`.
+The page posts that query to `POST api.bullpane.com/v1/checkout/key`, which checks
+Creem's signature (sha256 of `k=v|…|salt=<store API key>`), checks the subscription
+belongs to that customer and is live, and answers the key. Reopening the same link
+shows it again. By hand, for a customer who lost it:
+`node apps/license-api/scripts/subscription-key.mjs sub_… path/to/license-private.pem`.
+
+Trade-off: the activation id is derived from the subscription, so one key could run
+on two installations. Enforcing one would need storage in the Worker.
 
 ### Subscription key lifecycle
 
@@ -123,7 +149,7 @@ key like a production secret (offline, backed up, never in CI).
 ## Activating
 
 1. Buy at the checkout URL (`BULLPANE_CHECKOUT_URL`, shown on the "Unlock Pro" button).
-   The key is on the receipt email (sent by Creem).
+   The key is shown on the page Creem redirects to after payment (bullpane.com/thanks).
 2. Paste the key in **Settings → License**, or set `BULLPANE_LICENSE_KEY` in the
    environment. A key stored through the UI wins over the env var on boot; an env
    key with no stored activation is activated a few seconds after boot.

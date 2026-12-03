@@ -24,6 +24,8 @@ import { ApiFail, type StoreClient, type StoreLicense, statusFor } from "./store
 
 export interface Deps {
   store: StoreClient;
+  /** thanks page: signed Creem redirect → subscription key */
+  checkoutKey?: (rawQuery: string) => Promise<unknown>;
   now: () => number;
   privateKey: CryptoKey;
   leaseDays: number;
@@ -32,11 +34,25 @@ export interface Deps {
 const DAY = 86_400_000;
 const MAX_BODY_BYTES = 4096;
 
+const SITE_ORIGINS = new Set(["https://bullpane.com", "https://www.bullpane.com"]);
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
+}
+
+/** The thanks page on bullpane.com calls /v1/checkout/key from the browser. */
+function withCors(request: Request, response: Response): Response {
+  const origin = request.headers.get("origin") ?? "";
+  if (!SITE_ORIGINS.has(origin)) return response;
+  const headers = new Headers(response.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("access-control-allow-methods", "POST, OPTIONS");
+  headers.set("access-control-allow-headers", "content-type");
+  headers.set("vary", "origin");
+  return new Response(response.body, { status: response.status, headers });
 }
 
 function fail(status: number, error: LicenseApiError["error"], message: string): Response {
@@ -74,6 +90,7 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "");
 
   if (request.method === "GET" && path === "/v1/health") return json(200, { ok: true });
+  if (path === "/v1/checkout/key") return withCors(request, await checkoutKey(request, deps));
   if (request.method !== "POST") return fail(405, "validation", "Method not allowed");
 
   const store = deps.store;
@@ -111,6 +128,20 @@ export async function handle(request: Request, deps: Deps): Promise<Response> {
     }
     if (err instanceof ApiFail) return fail(err.status || statusFor(err.code), err.code, err.message);
     console.error("license-api unexpected error", err);
+    return fail(500, "upstream_unavailable", "Unexpected error");
+  }
+}
+
+async function checkoutKey(request: Request, deps: Deps): Promise<Response> {
+  if (request.method === "OPTIONS") return new Response(null, { status: 204 });
+  if (request.method !== "POST" || !deps.checkoutKey) return fail(405, "validation", "Method not allowed");
+  try {
+    const body = (await readJson(request)) as { query?: unknown };
+    if (typeof body?.query !== "string" || body.query.length > 2048) return fail(400, "validation", "query: expected the redirect query string");
+    return json(200, await deps.checkoutKey(body.query));
+  } catch (err) {
+    if (err instanceof ApiFail) return fail(err.status || statusFor(err.code), err.code, err.message);
+    console.error("checkout key unexpected error", err);
     return fail(500, "upstream_unavailable", "Unexpected error");
   }
 }
