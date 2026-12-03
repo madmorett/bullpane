@@ -171,6 +171,7 @@ td.w { color: var(--red); }
 .legal pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 footer { border-top: 1px solid var(--border); padding: 36px 0 48px; color: var(--fg-subtle); font-size: 13.5px; }
 footer .wrap { display: grid; gap: 14px; }
+footer .wrap > div { flex-wrap: wrap; }
 .foot-row { display: flex; flex-wrap: wrap; gap: 10px 18px; justify-content: space-between; align-items: center; }
 .foot-links { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .foot-row.sib { color: var(--fg-subtle); border-top: 1px solid var(--border); padding-top: 14px; }
